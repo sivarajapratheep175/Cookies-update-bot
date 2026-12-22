@@ -67,6 +67,10 @@ def read_cookies():
 
 
 def push_to_github(text):
+    missing = [name for name in ("GH_REPO", "GH_TOKEN") if not os.getenv(name)]
+    if missing:
+        sys.exit("Missing environment variable(s): " + ", ".join(missing))
+
     repo = os.environ["GH_REPO"]   # e.g. yourname/cookie-updater
     api = f"https://api.github.com/repos/{repo}/actions"
     s = requests.Session()

@@ -1,0 +1,4 @@
+.venv/
+yt-profile/
+__pycache__/
+*.py[cod]
