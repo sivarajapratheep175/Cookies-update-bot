@@ -1,3 +1,4 @@
 requests>=2.32,<3
 PyNaCl>=1.5,<2
 playwright>=1.49,<2
+firebase-admin>=6.5,<8
