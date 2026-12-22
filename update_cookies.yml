@@ -1,0 +1,93 @@
+name: Update Render cookies.txt
+
+on:
+  schedule:
+    - cron: "30 0 * * *"   # 00:30 UTC = 06:00 Sri Lanka time
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: update-render-cookies
+  cancel-in-progress: false
+
+jobs:
+  update-cookies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Upload cookies to Render and redeploy if changed
+        shell: bash
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+          YT_COOKIES_B64: ${{ secrets.YT_COOKIES_B64 }}
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cookies="$work/cookies.txt"
+
+          fail() { echo "::error::$1"; exit 1; }
+
+          [[ -n "$RENDER_API_KEY" ]]    || fail "RENDER_API_KEY is not set"
+          [[ -n "$RENDER_SERVICE_ID" ]] || fail "RENDER_SERVICE_ID is not set"
+
+          # 1. Read the cookies (base64 secret takes priority over raw)
+          if [[ -n "$YT_COOKIES_B64" ]]; then
+            printf '%s' "$YT_COOKIES_B64" | tr -d '\r\n ' | base64 -d > "$cookies" 2>/dev/null \
+              || fail "YT_COOKIES_B64 is not valid base64"
+          elif [[ -n "$YT_COOKIES" ]]; then
+            printf '%s\n' "$YT_COOKIES" > "$cookies"
+          else
+            fail "Set YT_COOKIES_B64 or YT_COOKIES"
+          fi
+          sed -i 's/\r$//' "$cookies"
+
+          head -n 1 "$cookies" | grep -qE '^# (Netscape )?HTTP Cookie File' \
+            || fail "Cookie data is not in Netscape cookies.txt format"
+
+          # Warn if every dated cookie has already expired
+          awk -F'\t' -v now="$(date +%s)" \
+            'NF==7 && $5>0 {t++; if ($5>now) live++} END {exit (t>0 && !live)}' "$cookies" \
+            || echo "::warning::All dated cookies have expired. Export a fresh cookies.txt."
+
+          base="https://api.render.com/v1/services/${RENDER_SERVICE_ID}"
+          auth="Authorization: Bearer ${RENDER_API_KEY}"
+
+          # Prints only the HTTP status; response bodies are never logged
+          api() {
+            curl -sS --connect-timeout 10 --max-time 60 \
+              -o "$work/response.json" -w '%{http_code}' \
+              -H "$auth" -H "Accept: application/json" "$@"
+          }
+
+          # 2. Skip the upload if Render already has the same content
+          code="$(api --retry 3 "$base/secret-files/cookies.txt")" || fail "Could not reach Render"
+          case "$code" in
+            2??)
+              if jq -e --rawfile new "$cookies" '.content == $new' "$work/response.json" >/dev/null 2>&1; then
+                echo "cookies.txt is unchanged. No upload or deploy needed."
+                exit 0
+              fi ;;
+            404) echo "cookies.txt not found yet; creating it." ;;
+            *) fail "Reading the secret file failed (HTTP $code)" ;;
+          esac
+
+          # 3. Upload
+          jq -n --rawfile content "$cookies" '{content: $content}' > "$work/body.json"
+          code="$(api --retry 3 -X PUT -H "Content-Type: application/json" \
+            --data-binary @"$work/body.json" "$base/secret-files/cookies.txt")" \
+            || fail "Could not reach Render"
+          [[ "$code" == 2?? ]] || fail "Updating cookies.txt failed (HTTP $code)"
+          echo "cookies.txt updated (HTTP $code)."
+
+          # 4. Deploy, so the running service gets the new file
+          code="$(api -X POST -H "Content-Type: application/json" -d '{}' "$base/deploys")" \
+            || code="000"
+          if [[ "$code" != 2?? ]]; then
+            fail "File saved, but the deploy failed (HTTP $code). Use Manual Deploy in Render."
+          fi
+          echo "Deploy triggered (HTTP $code)."
